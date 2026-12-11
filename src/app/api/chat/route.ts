@@ -1,5 +1,25 @@
 import { streamText } from "ai";
 import { createAnthropic } from "@ai-sdk/anthropic";
+import { auth } from "@clerk/nextjs/server";
+
+const clerkConfigured =
+  !!process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY &&
+  !process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY.includes("REPLACE_ME") &&
+  process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY.startsWith("pk_");
+
+// Size limits so one request can't run up a large bill.
+const MAX_MESSAGES = 30;
+const MAX_CHARS = 40_000;
+
+async function getUserId(): Promise<string | null> {
+  if (!clerkConfigured) return null;
+  try {
+    const { userId } = await auth();
+    return userId;
+  } catch {
+    return null;
+  }
+}
 
 const SYSTEM_PROMPT = `You are the FETech Analytics assistant — a helpful, concise AI built into a retail Business Intelligence platform.
 
@@ -27,15 +47,24 @@ export async function POST(req: Request) {
   try {
     const { messages, context, apiKey: userKey } = await req.json();
 
-    // Option A: platform-wide key (env var) takes priority
-    // Option B: user-supplied key as fallback
-    const apiKey = process.env.ANTHROPIC_API_KEY || userKey;
+    // Option A: platform-wide key (env var), only for signed-in users, so strangers can't spend it.
+    // Option B: user-supplied key as fallback (the visitor pays for their own use).
+    const platformKey = process.env.ANTHROPIC_API_KEY;
+    const userId = platformKey ? await getUserId() : null;
+    const apiKey = platformKey && userId ? platformKey : typeof userKey === "string" ? userKey : undefined;
 
     if (!apiKey || !apiKey.startsWith("sk-ant-")) {
       return Response.json(
         { error: "NO_KEY" },
         { status: 401 }
       );
+    }
+
+    if (!Array.isArray(messages) || messages.length === 0 || messages.length > MAX_MESSAGES) {
+      return Response.json({ error: "Too many messages" }, { status: 400 });
+    }
+    if (JSON.stringify(messages).length + String(context ?? "").length > MAX_CHARS) {
+      return Response.json({ error: "Request too large" }, { status: 413 });
     }
 
     const anthropic = createAnthropic({ apiKey });
@@ -52,6 +81,7 @@ export async function POST(req: Request) {
 
     return result.toTextStreamResponse();
   } catch (e) {
-    return Response.json({ error: String(e) }, { status: 500 });
+    console.error("[chat]", e);
+    return Response.json({ error: "Chat request failed" }, { status: 500 });
   }
 }
